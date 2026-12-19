@@ -339,6 +339,31 @@
         let lastRandomIndex = -1;
         let musicIsPlaying = false;
         let currentMusicObjectUrl = '';
+        const buzzerDuckVolume = 0.08;
+        const activeBuzzerAudios = new Set();
+        let musicVolumeBeforeBuzzer = null;
+        const buzzerAudios = new Map();
+        const buzzerGains = new Map([
+            ['audio/Buzzer_long.mp3', 2],
+            ['audio/Buzzer_short_double.mp3', 1.5]
+        ]);
+        let buzzerAudioContext = null;
+        const buzzerGainNodes = new Map();
+
+        ['audio/Buzzer_long.mp3', 'audio/Buzzer_short_double.mp3'].forEach((path) => {
+            const audio = new Audio(path);
+            audio.preload = 'auto';
+            audio.addEventListener('ended', () => {
+                activeBuzzerAudios.delete(audio);
+                updateMusicVolumeForBuzzer();
+            });
+            audio.addEventListener('error', () => {
+                activeBuzzerAudios.delete(audio);
+                updateMusicVolumeForBuzzer();
+            });
+            audio.load();
+            buzzerAudios.set(path, audio);
+        });
 
         function showStatus(message, isError = false) {
             const element = document.getElementById('statusMessage');
@@ -354,10 +379,60 @@
             }
         }
 
+        function updateMusicVolumeForBuzzer() {
+            if (!musicAudio) return;
+
+            if (activeBuzzerAudios.size > 0) {
+                if (musicVolumeBeforeBuzzer === null) {
+                    musicVolumeBeforeBuzzer = musicAudio.volume;
+                }
+                musicAudio.volume = Math.min(musicAudio.volume, buzzerDuckVolume);
+            } else if (musicVolumeBeforeBuzzer !== null) {
+                musicAudio.volume = musicVolumeBeforeBuzzer;
+                musicVolumeBeforeBuzzer = null;
+            }
+        }
+
         function playSound(path) {
-            const audio = new Audio(path);
+            const audio = buzzerAudios.get(path);
+            if (!audio) {
+                showStatus('ブザー音源が見つかりません。', true);
+                return;
+            }
+
+            audio.pause();
+            audio.currentTime = 0;
+            activeBuzzerAudios.add(audio);
+            updateMusicVolumeForBuzzer();
             audio.play().catch(() => {
-                // ignore playback errors on some browsers
+                activeBuzzerAudios.delete(audio);
+                updateMusicVolumeForBuzzer();
+                showStatus('ブザー音の再生に失敗しました。', true);
+            });
+        }
+
+        async function prepareBuzzerAmplification() {
+            const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextConstructor) {
+                showStatus('このブラウザーではブザー音を増幅できません。通常の音量で再生します。', true);
+                return;
+            }
+
+            if (!buzzerAudioContext) {
+                buzzerAudioContext = new AudioContextConstructor();
+            }
+            if (buzzerAudioContext.state !== 'running') {
+                await buzzerAudioContext.resume();
+            }
+
+            buzzerAudios.forEach((audio, path) => {
+                if (buzzerGainNodes.has(path)) return;
+                const source = buzzerAudioContext.createMediaElementSource(audio);
+                const gainNode = buzzerAudioContext.createGain();
+                gainNode.gain.value = buzzerGains.get(path);
+                source.connect(gainNode);
+                gainNode.connect(buzzerAudioContext.destination);
+                buzzerGainNodes.set(path, gainNode);
             });
         }
 
@@ -513,6 +588,7 @@
         function pauseTimer() {
             clearInterval(timerId);
             timerId = null;
+            musicController.stopPlayback();
             isPaused = true;
             document.getElementById("pauseButton").textContent = "再開";
             document.getElementById("timerResetButton").classList.remove("hidden");
@@ -520,6 +596,11 @@
 
         function resumeTimer() {
             if (timerId) return;
+            if (buzzerAudioContext && buzzerAudioContext.state !== 'running') {
+                buzzerAudioContext.resume().catch(() => {
+                    showStatus('ブザー音の増幅を再開できませんでした。', true);
+                });
+            }
             isPaused = false;
             document.getElementById("pauseButton").textContent = "一時停止";
             document.getElementById("timerResetButton").classList.add("hidden");
@@ -528,6 +609,12 @@
 
         async function startTimer() {
             if (timerId) return;
+
+            try {
+                await prepareBuzzerAmplification();
+            } catch (error) {
+                showStatus('ブザー音の増幅を有効にできませんでした。通常の音量で再生します。', true);
+            }
 
             applySettings();
             showTimerScreen();
@@ -644,8 +731,6 @@
         }
 
         function resetTimer() {
-            const shouldStopMusic = timerPhase !== 'initial' && timerPhase !== 'finished' && !isPaused;
-
             clearInterval(timerId);
             timerId = null;
             isPaused = false;
@@ -654,9 +739,7 @@
             showSettingsScreen();
             document.getElementById("startButton").textContent = "開始";
 
-            if (shouldStopMusic) {
-                musicController.stopPlayback();
-            }
+            musicController.stopPlayback();
 
             currentSet = 1;
             currentTime = workTime;
@@ -838,12 +921,14 @@
 
         const musicController = {
             currentIndex: -1,
+            playbackRequestId: 0,
 
             ensureAudio() {
                 if (!musicAudio) {
                     musicAudio = new Audio();
                     musicAudio.preload = 'auto';
                     musicAudio.volume = 0.8;
+                    updateMusicVolumeForBuzzer();
                     musicAudio.addEventListener('ended', () => {
                         this.advanceToNextTrack();
                     });
@@ -883,11 +968,14 @@
                 }
 
                 if (musicAudio.paused) {
+                    const playbackRequestId = this.playbackRequestId;
                     try {
                         await musicAudio.play();
+                        if (playbackRequestId !== this.playbackRequestId) return;
                         musicIsPlaying = true;
                         updateMusicDisplay();
                     } catch (error) {
+                        if (playbackRequestId !== this.playbackRequestId) return;
                         showStatus('音楽の再生に失敗しました。音源を再登録してください。', true);
                     }
                 }
@@ -908,11 +996,14 @@
                         return;
                     }
 
+                    const playbackRequestId = this.playbackRequestId;
                     try {
                         await musicAudio.play();
+                        if (playbackRequestId !== this.playbackRequestId) return;
                         musicIsPlaying = true;
                         updateMusicDisplay();
                     } catch (error) {
+                        if (playbackRequestId !== this.playbackRequestId) return;
                         const message = (error && error.name === 'NotAllowedError')
                             ? 'ブラウザが自動再生をブロックしました。再生ボタンをもう一度押してください。'
                             : '再生に失敗しました。音源を再登録してください。';
@@ -929,10 +1020,12 @@
             async playTrackAtIndex(index) {
                 if (!musicTracks[index]) return;
                 this.ensureAudio();
+                const playbackRequestId = ++this.playbackRequestId;
 
                 try {
                     const track = musicTracks[index];
                     const objectUrl = await getTrackUrl(track);
+                    if (playbackRequestId !== this.playbackRequestId) return;
                     if (currentMusicObjectUrl && currentMusicObjectUrl.startsWith('blob:')) {
                         URL.revokeObjectURL(currentMusicObjectUrl);
                     }
@@ -941,12 +1034,14 @@
                     musicAudio.src = objectUrl;
                     musicAudio.load();
                     await musicAudio.play();
+                    if (playbackRequestId !== this.playbackRequestId) return;
                     musicCurrentIndex = index;
                     this.currentIndex = index;
                     musicSelectedIndex = index;
                     musicIsPlaying = true;
                     updateMusicDisplay();
                 } catch (error) {
+                    if (playbackRequestId !== this.playbackRequestId) return;
                     const message = (error && error.name === 'NotAllowedError')
                         ? 'ブラウザが自動再生をブロックしました。再生ボタンをもう一度押してください。'
                         : (error && error.message) || '音楽データを取得できませんでした。再登録してください。';
@@ -987,6 +1082,8 @@
             },
 
             async advanceToNextTrack() {
+                if (this.currentIndex === -1) return;
+
                 if (!musicTracks.length) {
                     this.stopPlayback();
                     return;
@@ -1002,6 +1099,7 @@
             },
 
             async stopPlayback() {
+                this.playbackRequestId++;
                 if (!musicAudio) return;
                 musicAudio.pause();
                 musicAudio.currentTime = 0;
