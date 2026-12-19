@@ -312,6 +312,7 @@
             'audio/ogg',
             'audio/aac',
             'audio/m4a',
+            'audio/x-m4a',
             'audio/mp4',
             'audio/webm'
         ];
@@ -588,7 +589,7 @@
         function pauseTimer() {
             clearInterval(timerId);
             timerId = null;
-            musicController.stopPlayback();
+            musicController.pauseForTimer();
             isPaused = true;
             document.getElementById("pauseButton").textContent = "再開";
             document.getElementById("timerResetButton").classList.remove("hidden");
@@ -596,6 +597,7 @@
 
         function resumeTimer() {
             if (timerId) return;
+            musicController.resumeAfterTimerPause();
             if (buzzerAudioContext && buzzerAudioContext.state !== 'running') {
                 buzzerAudioContext.resume().catch(() => {
                     showStatus('ブザー音の増幅を再開できませんでした。', true);
@@ -846,6 +848,12 @@
                 const request = store.getAll();
                 request.onsuccess = () => {
                     const tracks = (request.result || []).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+                    tracks.forEach((track) => {
+                        delete track.objectUrl;
+                        if (track.url && track.url.startsWith('blob:')) {
+                            delete track.url;
+                        }
+                    });
                     musicTracks = tracks;
                     if (!musicTracks.length) {
                         musicSelectedIndex = 0;
@@ -868,7 +876,14 @@
                 const transaction = musicDb.transaction('tracks', 'readwrite');
                 const store = transaction.objectStore('tracks');
 
-                tracks.forEach((track) => store.put(track));
+                tracks.forEach((track) => {
+                    const savedTrack = { ...track };
+                    delete savedTrack.objectUrl;
+                    if (savedTrack.url && savedTrack.url.startsWith('blob:')) {
+                        delete savedTrack.url;
+                    }
+                    store.put(savedTrack);
+                });
 
                 transaction.oncomplete = () => resolve();
                 transaction.onerror = () => reject(transaction.error || new Error('音楽の保存に失敗しました。'));
@@ -890,27 +905,34 @@
             });
         }
 
+        function normalizeMusicMimeType(type) {
+            const normalizedType = typeof type === 'string' ? type.toLowerCase() : '';
+            if (normalizedType === 'audio/m4a' || normalizedType === 'audio/x-m4a') {
+                return 'audio/mp4';
+            }
+            return type || 'audio/*';
+        }
+
         function getTrackUrl(track) {
             return new Promise((resolve, reject) => {
-                if (track.objectUrl && track.objectUrl.startsWith('blob:')) {
-                    resolve(track.objectUrl);
-                    return;
-                }
-
                 if (track.file instanceof Blob) {
-                    const objectUrl = URL.createObjectURL(track.file);
+                    const mimeType = normalizeMusicMimeType(track.file.type);
+                    const file = mimeType === track.file.type
+                        ? track.file
+                        : new Blob([track.file], { type: mimeType });
+                    const objectUrl = URL.createObjectURL(file);
                     resolve(objectUrl);
                     return;
                 }
 
                 if (track.data instanceof ArrayBuffer) {
-                    const blob = new Blob([track.data], { type: track.mimeType || track.type || 'audio/*' });
+                    const blob = new Blob([track.data], { type: normalizeMusicMimeType(track.mimeType || track.type) });
                     const objectUrl = URL.createObjectURL(blob);
                     resolve(objectUrl);
                     return;
                 }
 
-                if (track.url) {
+                if (track.url && !track.url.startsWith('blob:')) {
                     resolve(track.url);
                     return;
                 }
@@ -922,6 +944,10 @@
         const musicController = {
             currentIndex: -1,
             playbackRequestId: 0,
+            pendingTrackIndex: -1,
+            shouldResumeAfterTimerPause: false,
+            resumeTrackIndex: -1,
+            resumeTrackTime: 0,
 
             ensureAudio() {
                 if (!musicAudio) {
@@ -933,6 +959,7 @@
                         this.advanceToNextTrack();
                     });
                     musicAudio.addEventListener('error', () => {
+                        if (this.currentIndex === -1) return;
                         showStatus('音楽の再生に失敗しました。音源を再登録してください。', true);
                         this.stopPlayback();
                     });
@@ -960,7 +987,7 @@
                 this.ensureAudio();
 
                 const startIndex = musicSelectedIndex;
-                if (this.currentIndex === -1) {
+                if (this.currentIndex === -1 || this.currentIndex !== startIndex) {
                     if (startIndex >= 0 && startIndex < musicTracks.length) {
                         await this.playTrackAtIndex(startIndex);
                     }
@@ -983,6 +1010,8 @@
 
             async togglePlayback() {
                 this.ensureAudio();
+                this.shouldResumeAfterTimerPause = false;
+                this.resumeTrackIndex = -1;
 
                 if (!musicTracks.length) {
                     showStatus('音楽ファイルが未登録です。追加してください。', true);
@@ -1017,36 +1046,95 @@
                 updateMusicDisplay();
             },
 
-            async playTrackAtIndex(index) {
+            async playTrackAtIndex(index, startTime = 0) {
                 if (!musicTracks[index]) return;
                 this.ensureAudio();
                 const playbackRequestId = ++this.playbackRequestId;
+                this.pendingTrackIndex = index;
 
                 try {
                     const track = musicTracks[index];
                     const objectUrl = await getTrackUrl(track);
                     if (playbackRequestId !== this.playbackRequestId) return;
-                    if (currentMusicObjectUrl && currentMusicObjectUrl.startsWith('blob:')) {
+                    if (currentMusicObjectUrl && currentMusicObjectUrl.startsWith('blob:') && currentMusicObjectUrl !== objectUrl) {
                         URL.revokeObjectURL(currentMusicObjectUrl);
                     }
                     currentMusicObjectUrl = objectUrl;
-                    track.objectUrl = objectUrl;
                     musicAudio.src = objectUrl;
-                    musicAudio.load();
-                    await musicAudio.play();
-                    if (playbackRequestId !== this.playbackRequestId) return;
                     musicCurrentIndex = index;
                     this.currentIndex = index;
                     musicSelectedIndex = index;
+                    musicAudio.load();
+                    await musicAudio.play();
+                    if (playbackRequestId !== this.playbackRequestId) return;
+                    if (startTime > 0 && Number.isFinite(musicAudio.duration)) {
+                        musicAudio.currentTime = startTime < musicAudio.duration ? startTime : 0;
+                    }
+                    this.pendingTrackIndex = -1;
                     musicIsPlaying = true;
                     updateMusicDisplay();
                 } catch (error) {
                     if (playbackRequestId !== this.playbackRequestId) return;
+                    this.pendingTrackIndex = -1;
                     const message = (error && error.name === 'NotAllowedError')
                         ? 'ブラウザが自動再生をブロックしました。再生ボタンをもう一度押してください。'
                         : (error && error.message) || '音楽データを取得できませんでした。再登録してください。';
                     showStatus(message, true);
                     this.stopPlayback();
+                }
+            },
+
+            pauseForTimer() {
+                const pendingTrackIndex = this.pendingTrackIndex;
+                this.shouldResumeAfterTimerPause = Boolean(
+                    musicIsPlaying || (musicAudio && !musicAudio.paused) || pendingTrackIndex !== -1
+                );
+                this.resumeTrackIndex = pendingTrackIndex !== -1
+                    ? pendingTrackIndex
+                    : this.currentIndex;
+                this.resumeTrackTime = pendingTrackIndex !== -1 || !musicAudio || musicAudio.paused || musicAudio.ended
+                    ? 0
+                    : musicAudio.currentTime;
+                this.playbackRequestId++;
+                this.pendingTrackIndex = -1;
+                if (musicAudio) {
+                    musicAudio.pause();
+                }
+                musicIsPlaying = false;
+                updateMusicDisplay();
+            },
+
+            async resumeAfterTimerPause() {
+                if (!this.shouldResumeAfterTimerPause) return;
+
+                const resumeTrackIndex = this.resumeTrackIndex;
+                const resumeTrackTime = this.resumeTrackTime;
+                this.shouldResumeAfterTimerPause = false;
+                this.resumeTrackIndex = -1;
+                this.resumeTrackTime = 0;
+
+                if (
+                    resumeTrackIndex >= 0 &&
+                    musicTracks[resumeTrackIndex] &&
+                    this.currentIndex === resumeTrackIndex &&
+                    musicAudio &&
+                    musicAudio.src
+                ) {
+                    const playbackRequestId = ++this.playbackRequestId;
+                    try {
+                        await musicAudio.play();
+                        if (playbackRequestId !== this.playbackRequestId) return;
+                        musicIsPlaying = true;
+                        updateMusicDisplay();
+                    } catch (error) {
+                        if (playbackRequestId !== this.playbackRequestId) return;
+                        const message = (error && error.name === 'NotAllowedError')
+                            ? 'ブラウザが自動再生をブロックしました。再生ボタンをもう一度押してください。'
+                            : (error && error.message) || '音楽の再生に失敗しました。音源を再登録してください。';
+                        showStatus(message, true);
+                    }
+                } else if (resumeTrackIndex >= 0 && musicTracks[resumeTrackIndex]) {
+                    await this.playTrackAtIndex(resumeTrackIndex, resumeTrackTime);
                 }
             },
 
@@ -1098,15 +1186,24 @@
                 await this.playTrackAtIndex(nextIndex);
             },
 
-            async stopPlayback() {
+            stopPlayback() {
                 this.playbackRequestId++;
+                this.pendingTrackIndex = -1;
+                this.shouldResumeAfterTimerPause = false;
+                this.resumeTrackIndex = -1;
+                this.resumeTrackTime = 0;
                 if (!musicAudio) return;
                 musicAudio.pause();
                 musicAudio.currentTime = 0;
-                musicAudio.src = '';
                 musicCurrentIndex = -1;
                 this.currentIndex = -1;
                 musicIsPlaying = false;
+                musicAudio.removeAttribute('src');
+                musicAudio.load();
+                if (currentMusicObjectUrl.startsWith('blob:')) {
+                    URL.revokeObjectURL(currentMusicObjectUrl);
+                }
+                currentMusicObjectUrl = '';
                 updateMusicDisplay();
             },
 
@@ -1114,13 +1211,9 @@
                 const trackIndex = musicTracks.findIndex((track) => track.id === trackId);
                 if (trackIndex === -1) return;
 
-                const [removedTrack] = musicTracks.splice(trackIndex, 1);
+                musicTracks.splice(trackIndex, 1);
                 const newIndex = musicSelectedIndex >= musicTracks.length ? 0 : musicSelectedIndex;
                 musicSelectedIndex = newIndex;
-
-                if (removedTrack && removedTrack.objectUrl && removedTrack.objectUrl.startsWith('blob:')) {
-                    URL.revokeObjectURL(removedTrack.objectUrl);
-                }
 
                 saveTracksToDatabase(musicTracks).catch(() => {});
                 deleteTrackFromDatabase(trackId).catch(() => {});
